@@ -1,0 +1,224 @@
+name: Temporary Patch 26 Source Recovery
+
+on:
+  workflow_dispatch:
+    inputs:
+      archive_url:
+        description: "One-time Dropbox download URL for the verified Patch 26 source ZIP"
+        required: true
+        type: string
+      target_branch:
+        description: "Existing recovery branch (must remain this exact branch)"
+        required: true
+        default: "recovery/patch26-bootstrap"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  restore-and-backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: bahaa_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d bahaa_ci"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout existing recovery branch
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.target_branch }}
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Download, inspect and verify Patch 26 archive
+        env:
+          ARCHIVE_URL: ${{ inputs.archive_url }}
+        run: |
+          set -Eeuo pipefail
+          [[ "${{ inputs.target_branch }}" == "recovery/patch26-bootstrap" ]] || {
+            echo "Refusing to write to any branch other than recovery/patch26-bootstrap"
+            exit 1
+          }
+          python3 - <<'PY'
+          import os
+          from urllib.parse import urlparse
+          u = urlparse(os.environ["ARCHIVE_URL"])
+          if u.scheme != "https" or not u.hostname or not u.hostname.endswith(".dl.dropboxusercontent.com"):
+              raise SystemExit("Archive URL must be a direct HTTPS Dropbox download URL")
+          PY
+          curl --fail --location --silent --show-error --retry 2 "$ARCHIVE_URL" -o /tmp/patch26-source.zip
+          echo "8230068ee10fcc0b353f7741e2d60bb3a664679d713e2b3f3b1338cc084a024f  /tmp/patch26-source.zip" | sha256sum --check
+          python3 - <<'PY'
+          import hashlib, pathlib, re, stat, zipfile
+          archive = pathlib.Path("/tmp/patch26-source.zip")
+          root_prefix = "BAHAA-SMART-CAR-AI/"
+          with zipfile.ZipFile(archive) as z:
+              bad = z.testzip()
+              if bad:
+                  raise SystemExit(f"Corrupt ZIP entry: {bad}")
+              infos = z.infolist()
+              files = [i for i in infos if not i.is_dir()]
+              if len(files) != 467:
+                  raise SystemExit(f"Expected 467 project files; found {len(files)}")
+              seen = set()
+              for info in infos:
+                  name = info.filename
+                  p = pathlib.PurePosixPath(name)
+                  if name in seen:
+                      raise SystemExit(f"Duplicate archive path: {name}")
+                  seen.add(name)
+                  if p.is_absolute() or ".." in p.parts or not name.startswith(root_prefix):
+                      raise SystemExit(f"Unsafe or unexpected archive path: {name}")
+                  if (info.external_attr >> 16) & 0o170000 == stat.S_IFLNK:
+                      raise SystemExit(f"Symlink rejected: {name}")
+              root = pathlib.Path("/tmp/patch26-extracted/BAHAA-SMART-CAR-AI")
+              root.parent.mkdir(parents=True, exist_ok=True)
+              z.extractall(root.parent)
+          manifest = root / "MANIFEST_SHA256_V0.17.6_PATCH26.txt"
+          if not manifest.is_file():
+              raise SystemExit("Patch 26 manifest missing")
+          rows = []
+          for line in manifest.read_text(encoding="utf-8").splitlines():
+              m = re.match(r"^([0-9a-f]{64})\s+(.+?)\s*$", line)
+              if m:
+                  rows.append((m.group(1), m.group(2)))
+          if len(rows) != 458:
+              raise SystemExit(f"Expected 458 manifest entries; found {len(rows)}")
+          missing, mismatch = [], []
+          for digest, rel in rows:
+              path = root / rel
+              if not path.is_file():
+                  missing.append(rel)
+              elif hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                  mismatch.append(rel)
+          if missing or mismatch:
+              raise SystemExit(f"Manifest mismatch: missing={len(missing)}, hash_mismatch={len(mismatch)}")
+          forbidden = []
+          for p in root.rglob("*"):
+              if not p.is_file():
+                  continue
+              name = p.name.lower()
+              if name.startswith(".env") and not name.endswith(".example"):
+                  forbidden.append(str(p.relative_to(root)))
+              if re.search(r"(id_rsa|\.pem$|\.p12$|\.pfx$|credentials\.json|service-account|secrets?\.(json|ya?ml))", name):
+                  forbidden.append(str(p.relative_to(root)))
+          if forbidden:
+              raise SystemExit("Potential secret files rejected: " + ", ".join(forbidden[:20]))
+          print("PASS: ZIP valid; 467 files; 458/458 manifest hashes verified; no real .env/private-key files.")
+          PY
+
+      - name: Import the verified source at repository root
+        run: |
+          set -Eeuo pipefail
+          cp -a /tmp/patch26-extracted/BAHAA-SMART-CAR-AI/. "$GITHUB_WORKSPACE/"
+          test -f README.md
+          test -f Makefile
+          test -f backend/app/main.py
+          test -f mobile/pubspec.yaml
+          test -f firmware/controller/CMakeLists.txt
+          python scripts/source_package_gate.py
+          python scripts/check_ci_test_coverage.py
+          python scripts/compile_python_sources.py
+
+      - name: Commit and push only the recovery branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          MAIN_BEFORE="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add --all
+          git diff --cached --quiet && { echo "No staged source changes; refusing empty recovery commit"; exit 1; }
+          git commit -m "chore(recovery): import verified V0.17.6 Patch 26 source"
+          git push origin "HEAD:refs/heads/recovery/patch26-bootstrap"
+          REMOTE_SHA="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/recovery/patch26-bootstrap" --jq '.object.sha')"
+          REMOTE_COUNT="$(gh api "repos/$GITHUB_REPOSITORY/git/trees/$REMOTE_SHA?recursive=1" --jq '[.tree[] | select(.type == "blob")] | length')"
+          MAIN_AFTER="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
+          [[ "$REMOTE_COUNT" == "467" ]] || { echo "Remote file count mismatch: $REMOTE_COUNT"; exit 1; }
+          [[ "$MAIN_AFTER" == "$MAIN_BEFORE" ]] || { echo "main unexpectedly changed during recovery"; exit 1; }
+          echo "RECOVERY_BRANCH=recovery/patch26-bootstrap" >> "$GITHUB_ENV"
+          echo "RECOVERY_COMMIT=$REMOTE_SHA" >> "$GITHUB_ENV"
+          echo "RECOVERY_FILES=$REMOTE_COUNT" >> "$GITHUB_ENV"
+          echo "PASS: pushed and verified $REMOTE_COUNT files on recovery branch; main unchanged."
+
+      - name: Run complete backend and engineering verification
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes nginx openssl
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r backend/requirements-dev.txt
+          make verify
+
+      - name: Run PostgreSQL 17 integration suite on disposable CI database
+        working-directory: backend
+        env:
+          DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/bahaa_ci
+          BAHAA_TEST_POSTGRES_URL: postgresql+psycopg://postgres:postgres@localhost:5432/bahaa_ci
+        run: |
+          set -Eeuo pipefail
+          alembic upgrade head
+          cd ..
+          make postgres-integration
+
+  mobile:
+    needs: restore-and-backend
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - name: Checkout restored source
+        uses: actions/checkout@v7
+        with:
+          ref: recovery/patch26-bootstrap
+          persist-credentials: false
+      - name: Set up Java 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Set up Flutter 3.50.3
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.50.3"
+          channel: stable
+          cache: true
+      - name: Generate Android debug runner
+        working-directory: mobile
+        run: flutter create --platforms=android --org com.bahaa --project-name bahaa_smart_car_ai .
+      - name: Apply Android permission and debug networking configuration
+        working-directory: mobile
+        run: python tooling/apply_platform_permissions.py --platform android
+      - name: Run Flutter tests and static analysis
+        working-directory: mobile
+        run: |
+          flutter pub get
+          flutter test --reporter expanded
+          flutter analyze
+      - name: Build unsigned debug APK for emulator/device testing
+        working-directory: mobile
+        run: |
+          flutter build apk --debug --dart-define=BAHAA_API_BASE_URL=http://10.0.2.2:8000
+          test -s build/app/outputs/flutter-apk/app-debug.apk
+          sha256sum build/app/outputs/flutter-apk/app-debug.apk > device-test-apk.sha256
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: bahaa-smart-car-ai-patch26-debug-apk
+          path: |
+            mobile/build/app/outputs/flutter-apk/app-debug.apk
+            mobile/device-test-apk.sha256
+          if-no-files-found: error
+          retention-days: 14
